@@ -1,0 +1,136 @@
+# app_secure_demo.py
+import sqlite3
+from flask import Flask, request, session, redirect, url_for, render_template_string
+from werkzeug.security import generate_password_hash, check_password_hash
+from datetime import timedelta
+
+app = Flask(__name__)
+app.secret_key = "change_this_to_a_random_secret_in_production"  # <-- CHANGE in real deployment
+app.permanent_session_lifetime = timedelta(hours=1)
+
+# Cookie security recommendations
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE='Lax',  # or 'Strict'
+    # SESSION_COOKIE_SECURE=True,   # enable when serving over HTTPS
+)
+
+DB_PATH = "database.db"
+
+def init_db():
+    """Create table and initial admin with hashed password (if not exists)."""
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT UNIQUE NOT NULL,
+                password TEXT NOT NULL
+            )
+        """)
+        # Insert admin only if not exists
+        cur = conn.execute("SELECT 1 FROM users WHERE username = ?", ("admin",))
+        if cur.fetchone() is None:
+            hashed = generate_password_hash("admin123")  # store hashed password
+            conn.execute("INSERT INTO users (username, password) VALUES (?, ?)", ("admin", hashed))
+        conn.commit()
+
+init_db()
+
+# HTML templates (small inline for demo)
+login_template_insecure = '''
+<h3>⚠️ Demo: SQL Injection Vulnerable Login (FOR DEMO ONLY)</h3>
+<form method="POST">
+    Username: <input name="username"><br>
+    Password: <input name="password"><br>
+    <input type="submit" value="Login">
+</form>
+<p>Hint: try <code>admin' --</code> as username to bypass (on insecure demo)</p>
+'''
+
+login_template_secure = '''
+<h3>🛡️ Demo: Secure Login (Prepared Statement + Hashed Password)</h3>
+<form method="POST">
+    Username: <input name="username"><br>
+    Password: <input name="password"><br>
+    <input type="submit" value="Login">
+</form>
+'''
+
+status_template = '''
+<p>Current user: {{ user }}</p>
+<p><a href="{{ url_for('logout') }}">Logout</a></p>
+'''
+
+# --- INSECURE LOGIN (kept for demonstration/teaching) ---
+@app.route('/login_insecure', methods=['GET', 'POST'])
+def login_insecure():
+    if request.method == 'POST':
+        username = request.form['username']
+        password = request.form['password']
+        # ❌ INSECURE: string concatenation -> SQL INJECTION possible
+        query = f"SELECT * FROM users WHERE username='{username}' AND password='{password}'"
+        print("[DEBUG] Insecure Query:  Untitled1:72 - # app_secure_demo.py:72", query)
+        with sqlite3.connect(DB_PATH) as conn:
+            cur = conn.execute(query)  # vulnerable
+            user = cur.fetchone()
+        if user:
+            session.permanent = True
+            session['user'] = user[1]
+            return login_template_insecure + "<p style='color:green'>✅ Đăng nhập thành công (insecure)!</p>" \
+                   + render_template_string(status_template, user=session.get('user'))
+        else:
+            return login_template_insecure + "<p style='color:red'>❌ Sai tài khoản hoặc mật khẩu!</p>"
+    return login_template_insecure
+
+# --- SECURE LOGIN ---
+@app.route('/login_secure', methods=['GET', 'POST'])
+def login_secure():
+    if request.method == 'POST':
+        username = request.form['username']
+        password = request.form['password']
+        # ✅ Parameterized query + passwords stored hashed
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.row_factory = sqlite3.Row
+            cur = conn.execute("SELECT * FROM users WHERE username = ?", (username,))
+            row = cur.fetchone()
+        if row and check_password_hash(row['password'], password):
+            session.permanent = True
+            session['user'] = row['username']
+            return login_template_secure + "<p style='color:green'>✅ Đăng nhập thành công (secure)!</p>" \
+                   + render_template_string(status_template, user=session.get('user'))
+        else:
+            return login_template_secure + "<p style='color:red'>❌ Sai tài khoản hoặc mật khẩu!</p>"
+    return login_template_secure
+
+@app.route('/logout')
+def logout():
+    session.pop('user', None)
+    return redirect(url_for('login_secure'))
+
+# Optional: route to create new user (secure) — demonstrates hashing usage
+@app.route('/register', methods=['GET', 'POST'])
+def register():
+    html = '''
+    <h3>Register (secure)</h3>
+    <form method="POST">
+      Username: <input name="username"><br>
+      Password: <input name="password"><br>
+      <input type="submit" value="Register">
+    </form>
+    '''
+    if request.method == 'POST':
+        username = request.form['username']
+        password = request.form['password']
+        hashed = generate_password_hash(password)
+        try:
+            with sqlite3.connect(DB_PATH) as conn:
+                conn.execute("INSERT INTO users (username, password) VALUES (?, ?)", (username, hashed))
+                conn.commit()
+            return html + "<p style='color:green'>✅ Tạo user thành công!</p>"
+        except sqlite3.IntegrityError:
+            return html + "<p style='color:red'>❌ Username đã tồn tại.</p>"
+    return html
+
+if __name__ == '__main__':
+    # For demo only: use debug=True locally. In production, run behind a WSGI server and enable HTTPS.
+    app.run(debug=True)
